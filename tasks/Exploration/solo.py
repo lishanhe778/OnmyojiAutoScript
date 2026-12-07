@@ -333,7 +333,8 @@ class SoloExploration(BaseExploration):
                     # 接受邀请后清掉计时器
                     wait_timer.clear()
                     continue
-                if wait_timer.started() and wait_timer.reached():
+                wait_timer.start()
+                if wait_timer.reached():
                     logger.warning('Wait timer reached')
                     break
 
@@ -360,7 +361,7 @@ class SoloExploration(BaseExploration):
                         continue
                 #
                 if self._check_mate_leave(friend_leave_timer):
-                    wait_timer.reset()
+                    wait_timer.clear()
                     continue
             #
             elif scene == Scene.BATTLE_PREPARE or scene == Scene.BATTLE_FIGHTING:

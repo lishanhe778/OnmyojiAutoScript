@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from cached_property import cached_property
 from pydantic import BaseModel, ValidationError
-from threading import Thread
+from threading import Lock, Thread
 from multiprocessing.queues import Queue
 
 
@@ -60,6 +60,8 @@ class Script:
         self.failure_record = {}
         # 运行loop的线程
         self.loop_thread: Thread = None
+        self._loop_lock = Lock()
+        self._restart_retry_at = None
         # 跨进程排队管理器（仅在 queue_mode=True 时初始化）
         self.instance_guard: InstanceGuard = None
         self.anti_ban_guard: AntiBanGuard = AntiBanGuard()
@@ -315,7 +317,9 @@ class Script:
             #         logger.info(f"[{self.config_name}] exited. Reason: Update")
             #         exit(0)
 
-            time.sleep(5)
+            remaining = (future - datetime.now()).total_seconds()
+            # Keep config reload polling within five seconds.
+            time.sleep(max(0.0, min(5, remaining)))
 
             if self.config.should_reload():
                 return False
@@ -333,7 +337,11 @@ class Script:
             now = datetime.now()
             antiban_wake = self.anti_ban_guard.wake_time(now, self.config.script.anti_ban)
             if antiban_wake is not None:
-                task.next_run = max(task.next_run, antiban_wake)
+                if self.instance_guard:
+                    self.instance_guard.remove_from_queue()
+                if not self.wait_until(antiban_wake):
+                    del_cached_property(self, "config")
+                continue
             if not self._try_acquire_queue_token():
                 del_cached_property(self, "config")
                 continue
@@ -581,8 +589,15 @@ class Script:
         except GameNotRunningError as e:
             logger.warning(e)
             self.exception_handler(e=e, command=command)
-            self.config.task_call('Restart')
-            return True
+            if command == 'Restart':
+                self._restart_retry_at = datetime.now() + timedelta(seconds=30)
+                self.config.task_delay(task='Restart', server=False, target=self._restart_retry_at)
+            else:
+                self.config.task_delay(
+                    task=command, server=False, target=datetime.now() + timedelta(minutes=1),
+                )
+                self.config.task_call('Restart')
+            return False
         except (GameStuckError, GameTooManyClickError) as e:
             logger.error(e)
             self.save_error_log()
@@ -702,6 +717,10 @@ class Script:
             # 所以这里直接把 task 改写成 Restart 并落进下方 Run 分支执行。
             if task != 'Restart' and (getattr(self.device, 'is_desktop', False) or IS_MACINTOSH) \
                     and not self.device.app_is_running():
+                if self._restart_retry_at is not None and datetime.now() < self._restart_retry_at:
+                    if not self.wait_until(self._restart_retry_at):
+                        del_cached_property(self, 'config')
+                    continue
                 logger.info('Game client not running, run `Restart` to launch and login first')
                 task = 'Restart'
                 self.is_first_task = False
@@ -758,9 +777,25 @@ class Script:
         创建一个线程，运行loop
         :return:
         """
-        if self.loop_thread is None:
-            self.loop_thread = Thread(target=self.loop, name='Script_loop')
+        with self._loop_lock:
+            if self.loop_thread is not None and self.loop_thread.is_alive():
+                return
+            self.loop_thread = Thread(target=self._run_loop_worker, name='Script_loop')
             self.loop_thread.start()
+
+    def _run_loop_worker(self) -> None:
+        try:
+            self.loop()
+        except SystemExit as exc:
+            self._gui_set_status('Error' if exc.code else 'Free')
+        except Exception:
+            logger.exception(f'Scheduler stopped for {self.config_name}')
+            self._gui_set_status('Error')
+        else:
+            self._gui_set_status('Free')
+        finally:
+            with self._loop_lock:
+                self.loop_thread = None
 
 
 if __name__ == "__main__":

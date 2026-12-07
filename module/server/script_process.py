@@ -2,10 +2,11 @@
 # @author runhey
 # 脚本进程
 # github https://github.com/runhey
-import sys, os
+import sys
 import signal
 import multiprocessing
-from asyncio import QueueEmpty, CancelledError, sleep
+from asyncio import CancelledError, Lock, create_task, sleep, to_thread
+from queue import Empty
 from enum import Enum
 
 from module.logger import logger
@@ -27,41 +28,79 @@ class ScriptProcess(ScriptWSManager):
         if config_name not in ConfigManager.all_script_files():
             raise FileNotFoundError(f'{config_name}.json not found')
         self.config_name = config_name  # config_name
-        self.log_pipe_out, self.log_pipe_in = multiprocessing.Pipe(False)
-        self.state_queue = multiprocessing.Queue()
+        self.log_pipe_out = None
+        self.state_queue = None
         self.state: ScriptState = ScriptState.INACTIVE
         self._process = None
+        self._lifecycle_lock = Lock()
+        self._exit_monitor = None
 
     async def start(self):
-        self.state = ScriptState.RUNNING
-        await self.broadcast_state({"state": self.state})
-        if self._process:
-            logger.warning(f'Script {self.config_name} is initialized')
-        if self._process and self._process.is_alive():
-            logger.warning(f'Script {self.config_name} is already running and first stop it')
-            self.stop()
-        self._process = multiprocessing.Process(target=func,
-                                                args=(self.config_name, self.state_queue, self.log_pipe_in,),
-                                                name=self.config_name,
-                                                daemon=True
-                                                )
-        self._process.start()
+        async with self._lifecycle_lock:
+            if self._process is not None and self._process.is_alive():
+                return
+            if self._process is not None:
+                self._close_process()
+            log_out, log_in = multiprocessing.Pipe(False)
+            state_queue = multiprocessing.Queue()
+            process = multiprocessing.Process(
+                target=func, args=(self.config_name, state_queue, log_in),
+                name=self.config_name, daemon=True,
+            )
+            try:
+                process.start()
+            except BaseException:
+                log_out.close()
+                state_queue.close()
+                process.close()
+                raise
+            finally:
+                log_in.close()
+            self.log_pipe_out = log_out
+            self.state_queue = state_queue
+            self._process = process
+            self.state = ScriptState.RUNNING
+            self._exit_monitor = create_task(self._monitor_exit(process))
+            await self.broadcast_state({"state": self.state})
+
+    async def _monitor_exit(self, process):
+        while True:
+            await sleep(0.2)
+            async with self._lifecycle_lock:
+                if self._process is not process:
+                    return
+                if process.exitcode is None:
+                    continue
+                exitcode = process.exitcode
+                self._close_process()
+                self.state = ScriptState.INACTIVE if exitcode == 0 else ScriptState.WARNING
+                await self.broadcast_state({"state": self.state, "exitcode": exitcode})
+                return
+
+    def _close_process(self):
+        self._process.join()
+        self._process.close()
+        self._process = None
+        self.log_pipe_out.close()
+        self.log_pipe_out = None
+        self.state_queue.close()
+        self.state_queue = None
 
     async def stop(self):
-        self.state = ScriptState.INACTIVE
-        await self.broadcast_state({"state": self.state})
-        if self._process is None:
-            logger.warning(f'Script {self.config_name} process is removed')
-            return
-        if not self._process.is_alive():
-            logger.warning(f'Script {self.config_name} is not running')
-            return
-        self._process.terminate()
-        self._process.join(timeout=0.7)
-        if self._process.is_alive():
-            logger.error(f'Script {self.config_name} subprocess terminate failed')
-            self._process.kill()
-        self._process = None
+        async with self._lifecycle_lock:
+            process = self._process
+            if process is not None:
+                if process.is_alive():
+                    process.terminate()
+                    await to_thread(process.join, 0.7)
+                    if process.is_alive():
+                        process.kill()
+                        await to_thread(process.join, 0.7)
+                    if process.is_alive():
+                        raise RuntimeError(f'Script {self.config_name} did not stop')
+                self._close_process()
+            self.state = ScriptState.INACTIVE
+            await self.broadcast_state({"state": self.state})
 
     async def coroutine_broadcast_state(self):
         try:
@@ -71,8 +110,7 @@ class ScriptProcess(ScriptWSManager):
                     continue
                 await sleep(0.1)
                 try:
-                    if self.state_queue.empty():
-                        await sleep(1)
+                    if self.state_queue is None:
                         continue
                     data = self.state_queue.get_nowait()
                     if not data:
@@ -81,9 +119,7 @@ class ScriptProcess(ScriptWSManager):
                     if 'state' in data and data['state'] == ScriptState.WARNING:
                         self.state = ScriptState.WARNING
                     await self.broadcast_state(data)
-                except QueueEmpty as e:
-                    logger.warning(f'QueueEmpty: {e}')
-                    await sleep(0.5)
+                except Empty:
                     continue
                 except Exception as e:
                     logger.error(f'Error: {e}')
@@ -100,7 +136,7 @@ class ScriptProcess(ScriptWSManager):
                     continue
                 await sleep(0.05)
                 try:
-                    if not self.log_pipe_out.poll():
+                    if self.log_pipe_out is None or not self.log_pipe_out.poll():
                         await sleep(0.3)
                         continue
                     log = self.log_pipe_out.recv()
@@ -140,12 +176,7 @@ def func(config: str, state_queue: multiprocessing.Queue, log_pipe_in) -> None:
             logger.error(f'Error: {e}')
             raise
     start_log()
-    import time
     try:
-        # while 1:
-        #     time.sleep(1)
-        #     logger.info(f'Script {config} is running')
-        #     state_queue.put({"state": ScriptState.RUNNING})
         from script import Script
         script = Script(config_name=config)
         script.state_queue = state_queue
@@ -153,9 +184,7 @@ def func(config: str, state_queue: multiprocessing.Queue, log_pipe_in) -> None:
     except SystemExit as e:
         logger.info(f'Script {config} process exit')
         logger.error(f'Error: {e}')
-        state_queue.put({"state": ScriptState.WARNING})
-        time.sleep(0.1)
-        exit(-1)
+        raise
     except Exception as e:
         logger.exception(f'Run script {config} error')
         logger.error(f'Error: {e}')

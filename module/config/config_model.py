@@ -8,7 +8,8 @@ import re
 import inflection
 
 from pathlib import Path
-from pydantic import BaseModel, ValidationError, Field
+from pydantic import BaseModel, ValidationError, Field, PrivateAttr
+from copy import deepcopy
 
 from module.config.utils import *
 from module.logger import logger
@@ -155,6 +156,8 @@ class ConfigModel(ConfigBase):
     guild_activity_monitor: GuildActivityMonitor = Field(default_factory=GuildActivityMonitor)
     budokai_tournament: BudokaiTournament = Field(default_factory=BudokaiTournament)
 
+    _saved_fields: dict = PrivateAttr(default_factory=dict)
+
     def __init__(self, config_name: str=None) -> None:
         """
 
@@ -166,6 +169,7 @@ class ConfigModel(ConfigBase):
         data = self.read_json(config_name)
         data["config_name"] = config_name
         super().__init__(**data)
+        self._saved_fields = deepcopy(self.model_dump(exclude={'running_task'}))
 
     def __setattr__(self, key, value):
         """
@@ -175,8 +179,8 @@ class ConfigModel(ConfigBase):
         :return:
         """
         super().__setattr__(key, value)
-        logger.info("auto save config")
-        self.save()
+        if key != 'running_task':
+            self.save()
 
     @staticmethod
     def read_json(config_name: str) -> dict:
@@ -241,7 +245,37 @@ class ConfigModel(ConfigBase):
 
         :return:
         """
-        self.write_json(self.config_name, self.model_dump())
+        current = self.model_dump(exclude={'running_task'})
+        if current == self._saved_fields:
+            return
+        path = Path.cwd() / "config" / f"{self.config_name}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(f"{path}.lock"):
+            if path.exists():
+                with path.open(encoding="utf-8") as stream:
+                    latest = json.load(stream)
+                self._merge_changed_fields(latest, self._saved_fields, current)
+            else:
+                latest = current
+            with atomic_write(path, overwrite=True, encoding="utf-8", newline="") as stream:
+                json.dump(latest, stream, indent=2, ensure_ascii=False, default=str)
+        self._saved_fields = deepcopy(current)
+
+    @staticmethod
+    def _merge_changed_fields(latest, previous, current):
+        for key, value in current.items():
+            if key not in previous:
+                latest[key] = value
+            elif value == previous[key]:
+                continue
+            elif isinstance(value, dict) and isinstance(previous[key], dict):
+                target = latest.get(key)
+                if not isinstance(target, dict):
+                    latest[key] = value
+                else:
+                    ConfigModel._merge_changed_fields(target, previous[key], value)
+            else:
+                latest[key] = value
 
     @staticmethod
     def type(key: str) -> str:

@@ -9,6 +9,14 @@ from module.logger import logger
 class ConfigManager:
 
     @staticmethod
+    def _natural_key(name: str) -> list:
+        """Sort names by embedded numbers: MuMu-2 before MuMu-10."""
+        return [
+            (1, int(part)) if part.isdigit() else (0, part.casefold())
+            for part in re.split(r'(\d+)', name)
+        ]
+
+    @staticmethod
     def all_script_files() -> list[str]:
         """
         获取所有的脚本文件 除了tmplate
@@ -26,7 +34,7 @@ class ConfigManager:
             # 如果没有脚本文件 则创建一个
             ConfigManager.copy(file='oas1', template='template')
             result.append('oas1')
-        result.sort()
+        result.sort(key=ConfigManager._natural_key)
         return result
 
     @staticmethod

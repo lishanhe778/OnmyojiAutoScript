@@ -28,12 +28,12 @@ class ScriptTask(GameUi, GuildActivityMonitorAssets):
         run_days = sorted({day for day in map(int, re.findall(r'\d+', monitor_config.run_days)) if 1 <= day <= 7})
         if not run_days:
             logger.warning(f"运行日期配置无效: {monitor_config.run_days}，跳过 GuildActivityMonitor")
+            self.set_next_run(task='GuildActivityMonitor', server=False, target=now + timedelta(hours=1))
             return False
 
         in_run_days = today in run_days
-        candidate_days = [day for day in run_days if day != today] if in_run_days else run_days
-        delta_days = min((day - today) % 7 for day in candidate_days)
-        next_date = now + timedelta(days=delta_days or 7)
+        delta_days = min((day - today) % 7 or 7 for day in run_days)
+        next_date = now + timedelta(days=delta_days)
 
         server_update = self.config.guild_activity_monitor.scheduler.server_update
         use_server_time = (server_update.hour, server_update.minute, server_update.second) != (9, 0, 0)
@@ -141,9 +141,14 @@ class ScriptTask(GameUi, GuildActivityMonitorAssets):
 
     def get_notification_info_ocr(self, keywords: list) -> str:
         """通过OCR识别屏幕通知区域，返回活动关键字"""
+        if not keywords:
+            return ''
+        rule = self.O_GUILD_ACTIVITY_NOTIFY
+        boxed_results = rule.detect_and_ocr(self.device.image)
+        if not boxed_results:
+            return ''
         for keyword in keywords:
-            result = self.O_GUILD_ACTIVITY_NOTIFY.ocr(self.device.image, keyword=keyword)
-            if result != (0, 0, 0, 0):
+            if rule.filter(boxed_results, keyword):
                 return keyword
         return ''
 

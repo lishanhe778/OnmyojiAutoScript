@@ -370,14 +370,22 @@ class RuleImage(RuleImageMallResourceMixin):
         :param threshold:
         :return:
         """
-        if roi is not None:
-            self.roi_back = expand_roi(roi, ROI_BACK_EXPAND)
+        height, width = image.shape[:2]
+        effective_roi = expand_roi(
+            self.roi_back if roi is None else roi,
+            0 if roi is None else ROI_BACK_EXPAND,
+            (width, height),
+        )
         if threshold is None:
             threshold = self.threshold
         if not (self.is_template_match or self.is_masked_template_match):
             raise Exception(f"unknown method {self.method}")
-        source = self.corp(image)
+        source = self.corp(image, effective_roi)
         mat = self.image
+        if (mat is None or not mat.size or not source.size
+                or mat.shape[0] > source.shape[0] or mat.shape[1] > source.shape[1]
+                or mat.shape[2:] != source.shape[2:] or mat.dtype != source.dtype):
+            return []
         mask = self.mask if self.is_masked_template_match else None
         if self._template_is_degenerate(mat, mask):
             logger.error(f"{self.name} template is flat (no variance in matching area), treated as not matched")
@@ -391,7 +399,7 @@ class RuleImage(RuleImageMallResourceMixin):
             self.last_score = float(results.max())
         locations = np.where(results >= threshold)
         matches = []
-        x0, y0 = self.roi_back[:2]
+        x0, y0 = effective_roi[:2]
         for pt in zip(*locations[::-1]):  # (x, y) coordinates
             score = results[pt[1], pt[0]]
             # 得分, x, y, w, h
@@ -408,14 +416,22 @@ class RuleImage(RuleImageMallResourceMixin):
         :param threshold:
         :return:
         """
-        if roi is not None:
-            self.roi_back = expand_roi(roi, ROI_BACK_EXPAND)
+        height, width = image.shape[:2]
+        effective_roi = expand_roi(
+            self.roi_back if roi is None else roi,
+            0 if roi is None else ROI_BACK_EXPAND,
+            (width, height),
+        )
         if threshold is None:
             threshold = self.threshold
         if not (self.is_template_match or self.is_masked_template_match):
             raise Exception(f"unknown method {self.method}")
-        source = self.corp(image)
+        source = self.corp(image, effective_roi)
         mat = self.image
+        if (mat is None or not mat.size or not source.size
+                or mat.shape[0] > source.shape[0] or mat.shape[1] > source.shape[1]
+                or mat.shape[2:] != source.shape[2:] or mat.dtype != source.dtype):
+            return []
         mask = self.mask if self.is_masked_template_match else None
         if self._template_is_degenerate(mat, mask):
             logger.error(f"{self.name} template is flat (no variance in matching area), treated as not matched")
@@ -429,7 +445,7 @@ class RuleImage(RuleImageMallResourceMixin):
             self.last_score = float(results.max())
         locations = np.where(results >= threshold)
         matches = []
-        x0, y0 = self.roi_back[:2]
+        x0, y0 = effective_roi[:2]
         for pt in zip(*locations[::-1]):  # (x, y) coordinates
             score = results[pt[1], pt[0]]
             # 得分, x, y, w, h

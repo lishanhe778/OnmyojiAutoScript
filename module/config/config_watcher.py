@@ -4,7 +4,7 @@
 import os
 from datetime import datetime
 
-from module.config.utils import filepath_config, DEFAULT_TIME
+from module.config.utils import filepath_config
 from module.logger import logger
 
 class ConfigWatcher:
@@ -15,27 +15,25 @@ class ConfigWatcher:
     和获取当前修改时间(get_mtime)。
     """
     config_name = 'script'
-    start_mtime = DEFAULT_TIME
+    start_mtime = None
 
     def start_watching(self) -> None:
         self.start_mtime = self.get_mtime()
 
-    def get_mtime(self) -> datetime:
-        """
-        Last modify time of the file
-        """
-        timestamp = os.stat(filepath_config(self.config_name)).st_mtime
-        mtime = datetime.fromtimestamp(timestamp).replace(microsecond=0)
-        return mtime
+    def get_mtime(self) -> int:
+        return os.stat(filepath_config(self.config_name)).st_mtime_ns
 
     def should_reload(self) -> bool:
         """
         Returns:
             bool: Whether the file has been modified and configs should reload
         """
+        if self.start_mtime is None:
+            return False
         mtime = self.get_mtime()
-        if mtime > self.start_mtime:
-            logger.info(f'Config "{self.config_name}" changed at {mtime}')
+        if mtime != self.start_mtime:
+            changed_at = datetime.fromtimestamp(mtime / 1_000_000_000)
+            logger.info(f'Config "{self.config_name}" changed at {changed_at}')
             return True
         else:
             return False

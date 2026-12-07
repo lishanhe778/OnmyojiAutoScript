@@ -147,6 +147,7 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
         timer_check = Timer(2)
         timer_check.start()
         click_ap = False
+        banner_clicks = 0
         while 1:
             self.screenshot()
 
@@ -155,16 +156,23 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
                 timer_check.reset()
                 continue
 
+            # 横幅仍在时，给页面留出响应时间，避免每帧重复点击。
+            if banner_clicks < 2:
+                banner_retry_at = getattr(self, '_guild_banner_retry_at', 0.0)
+                if time.monotonic() < banner_retry_at:
+                    if self.appear(self.I_GUILD_EXPAND):
+                        continue
+                elif self.appear_then_click(self.I_GUILD_EXPAND):
+                    self._guild_banner_retry_at = time.monotonic() + random.uniform(1.0, 3.0)
+                    banner_clicks += 1
+                    timer_check.reset()
+                    continue
+
             if timer_check.reached():
                 return False
 
             if click_ap and not self.appear(self.I_GUILD_AP) and not self.appear(self.I_UI_REWARD):
                 return True
-
-            # 关闭展开的寮活动横幅
-            if self.appear_then_click(self.I_GUILD_EXPAND):
-                timer_check.reset()
-                continue
 
             # 资金收取确认
             if self.appear_then_click(self.I_GUILD_ASSETS_RECEIVE, interval=1):

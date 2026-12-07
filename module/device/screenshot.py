@@ -162,7 +162,7 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
             # 区间改写用户配置。桌面模式 BitBlt 单帧约 5ms，允许更小间隔
             if getattr(self, 'is_desktop', False):
                 interval = limit_in(origin, 0.05, 0.3)
-            elif self.config.Emulator_ScreenshotMethod == 'nemu_ipc':
+            elif self.config.script.device.screenshot_method == 'nemu_ipc':
                 # nemu_ipc 截图便宜，允许更小默认
                 interval = limit_in(origin, 0.1, 0.2)
             else:

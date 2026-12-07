@@ -407,8 +407,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
 
     def wait_until_stable(self,
                           target: RuleImage,
-                          timer=Timer(0.3, count=1),
-                          timeout=Timer(5, count=10),
+                          timer=None,
+                          timeout=None,
                           skip_first_screenshot=True):
         """
         等待目标稳定，即连续多次匹配成功
@@ -418,6 +418,10 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         :param skip_first_screenshot:
         :return:
         """
+        if timer is None:
+            timer = Timer(0.3, count=1)
+        if timeout is None:
+            timeout = Timer(5, count=10)
         target._match_init = False
         timeout.reset()
         while 1:
@@ -565,15 +569,21 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         result = target.ocr(self.device.image, exact=exact)
         appear = False
 
-        if not target.keyword or target.keyword == '':
-            appear = False
+        keyword = target.keyword
+        if not keyword and target.mode is not OcrMode.FULL:
+            return False
         match target.mode:
             case OcrMode.FULL:  # 全匹配
                 appear = result != (0, 0, 0, 0)
             case OcrMode.SINGLE:
                 appear = result == target.keyword
             case OcrMode.DIGIT:
-                appear = result == int(target.keyword)
+                try:
+                    expected = int(keyword)
+                except (TypeError, ValueError):
+                    logger.warning(f'Invalid digit keyword for {target.name}: {keyword!r}')
+                    return False
+                appear = result == expected
             case OcrMode.DIGITCOUNTER:
                 appear = result == target.ocr_str_digit_counter(target.keyword)
             case OcrMode.DURATION:
@@ -635,7 +645,7 @@ class BaseTask(GlobalGameAssets, CostumeBase):
                 swipe_down = True
             elif target.is_ocr:
                 result = target.ocr_appear(self.device.image, name=name)
-                swipe_down = result is not None and isinstance(result, int) and result > 0
+                swipe_down = result is None or (isinstance(result, int) and result > 0)
                 swipe_distance_ratio = 1
             # 结果是坐标证明找到了, 非坐标都是没找到
             if result is not None and isinstance(result, tuple):
