@@ -178,8 +178,8 @@ class RuleList:
         # 开始一次ocr的检测
         boxed_results: list[BoxedResult] = self._target.detect_and_ocr(image)
         if not boxed_results:
-            logger.warning(f'Not angy result in image')
-            return 0, 0
+            logger.warning('No OCR results in list')
+            return None
 
         # 判断所有的结果，给获取的列表建立引索
         # index_list = self._target.filter(boxed_results, name)

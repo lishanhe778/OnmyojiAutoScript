@@ -71,7 +71,7 @@ Item {
                 }
 
                 var object = null
-                if(arg.type === "string"){
+                if(arg.type === "string" || (arg.type === "date_time" && arg.name === "reset_task_datetime")){
                     object = string_item.createObject(group_column)
                     if(object === null){
                         console.error("can not create component string_item", arg.title)
@@ -144,7 +144,11 @@ Item {
                 }
                 placeholderText: ""
                 onEditingFinished: {
-                    if(stringItem.isDateTime){
+                    const isResetTime = modelData.name === "reset_task_datetime"
+                    if(isResetTime && text === modelData.value){
+                        return
+                    }
+                    if(stringItem.isDateTime && !isResetTime){
                         if(string_text.text === ""){
                             string_text.text = utils.current_datetime()
                         }
@@ -350,8 +354,14 @@ Item {
                 selected: true
                 clickFunc: function click_func(){
                     selected = !selected
+                    const isResetAction = modelData.name === "reset_task_datetime_enable"
                     if(set_task(itemArg.parent.parent.parent.groupName, modelData.name, selected)){
+                        if(isResetAction){
+                            selected = false
+                        }
                         showSuccess( qsTr("Successful setting"))
+                    }else if(isResetAction){
+                        selected = !selected
                     }
                 }
             }

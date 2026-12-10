@@ -8,7 +8,8 @@ import re
 import inflection
 
 from pathlib import Path
-from pydantic import BaseModel, ValidationError, Field
+from pydantic import BaseModel, ValidationError, Field, PrivateAttr
+from copy import deepcopy
 
 from module.config.utils import *
 from module.logger import logger
@@ -19,7 +20,7 @@ from tasks.Exploration.config import Exploration
 from tasks.RyouToppa.config import RyouToppa
 from tasks.Dokan.config import Dokan
 from tasks.Script.config import Script
-from tasks.Restart.config import Restart
+from tasks.Restart.config import Restart, TasksReset, beijing_now
 from tasks.GlobalGame.config import GlobalGame
 # 每日任务-----------------------------------------------------------------------------------------------------
 from tasks.AreaBoss.config import AreaBoss
@@ -82,6 +83,23 @@ from tasks.WeeklyTrifles.config import WeeklyTrifles
 from tasks.MysteryShop.config import MysteryShop
 from tasks.Duel.config import Duel
 # ----------------------------------------------------------------------------------------------------------------------
+
+class ConfigConflictError(RuntimeError):
+    """The config changed on disk and the edit cannot be merged safely."""
+
+
+_LIST_IDENTITIES = {
+    'invite_info_list': ('name',),
+    'sup_account_list': ('account', 'svr', 'character'),
+    'md_strategies': ('md_match_names',),
+}
+
+_INDEXED_LIST_COUNTS = {
+    'invite_info_list': ('find_jade_config', 'invite_info_count'),
+    'sup_account_list': ('find_jade_config', 'sup_account_count'),
+    'md_strategies': ('meta_demon_config', 'md_strategy_count'),
+}
+
 
 class ConfigModel(ConfigBase):
     config_name: str = "oas"
@@ -155,6 +173,8 @@ class ConfigModel(ConfigBase):
     guild_activity_monitor: GuildActivityMonitor = Field(default_factory=GuildActivityMonitor)
     budokai_tournament: BudokaiTournament = Field(default_factory=BudokaiTournament)
 
+    _saved_fields: dict = PrivateAttr(default_factory=dict)
+
     def __init__(self, config_name: str=None) -> None:
         """
 
@@ -166,6 +186,7 @@ class ConfigModel(ConfigBase):
         data = self.read_json(config_name)
         data["config_name"] = config_name
         super().__init__(**data)
+        self._saved_fields = deepcopy(self.model_dump(exclude={'running_task'}))
 
     def __setattr__(self, key, value):
         """
@@ -175,8 +196,8 @@ class ConfigModel(ConfigBase):
         :return:
         """
         super().__setattr__(key, value)
-        logger.info("auto save config")
-        self.save()
+        if key != 'running_task':
+            self.save()
 
     @staticmethod
     def read_json(config_name: str) -> dict:
@@ -185,8 +206,7 @@ class ConfigModel(ConfigBase):
         :param config_name:  不带后缀
         :return:
         """
-        filepath = Path.cwd() / "config" / f"{config_name}.json"
-        return read_file(filepath)
+        return read_file(filepath_config(config_name))
 
     @staticmethod
     def write_json(config_name: str, data) -> None:
@@ -196,8 +216,7 @@ class ConfigModel(ConfigBase):
         :param data:  字典而不是字符串
         :return:
         """
-        filepath = Path.cwd() / "config" / f"{config_name}.json"
-        write_file(filepath, data)
+        write_file(filepath_config(config_name), data)
 
     def gui_args(self, task: str) -> str:
         """
@@ -212,6 +231,9 @@ class ConfigModel(ConfigBase):
             return ''
 
         schema2 = task_gui.schema()
+        if task == 'restart':
+            reset_schema = schema2['$defs']['TasksReset']['properties']['reset_task_datetime']
+            reset_schema['default'] = beijing_now().strftime('%Y-%m-%d %H:%M:%S')
         # https://github.com/pydantic/pydantic/discussions/5687
         if 'definitions' in schema2:
             if 'Scheduler' in schema2['definitions']:
@@ -234,14 +256,119 @@ class ConfigModel(ConfigBase):
         if task is None:
             logger.warning(f'{task_name} is no inexistence')
             return ''
-        return task.json()
+        return task.model_dump_json(context={'display_reset_time': True})
 
     def save(self) -> None:
         """
 
         :return:
         """
-        self.write_json(self.config_name, self.model_dump())
+        current = self.model_dump(exclude={'running_task'})
+        if current == self._saved_fields:
+            return
+        path = Path(filepath_config(self.config_name))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(f"{path}.lock"):
+            if path.exists():
+                with path.open(encoding="utf-8") as stream:
+                    latest = json.load(stream)
+                self._merge_changed_fields(latest, self._saved_fields, current)
+            else:
+                latest = current
+            with atomic_write(path, overwrite=True, encoding="utf-8", newline="") as stream:
+                json.dump(latest, stream, indent=2, ensure_ascii=False, default=str)
+        self._saved_fields = deepcopy(current)
+
+    @staticmethod
+    def _merge_changed_fields(latest, previous, current):
+        indexed_keys = ConfigModel._merge_indexed_lists(latest, previous, current)
+        for key, value in current.items():
+            if key in indexed_keys:
+                continue
+            if key not in previous:
+                latest[key] = value
+            elif value == previous[key]:
+                continue
+            elif isinstance(value, dict) and isinstance(previous[key], dict):
+                target = latest.get(key)
+                if not isinstance(target, dict):
+                    latest[key] = value
+                else:
+                    ConfigModel._merge_changed_fields(target, previous[key], value)
+            elif isinstance(value, list) or isinstance(previous[key], list):
+                ConfigModel._merge_list_field(latest, key, previous[key], value)
+            else:
+                latest[key] = value
+
+    @staticmethod
+    def _merge_indexed_lists(latest, previous, current):
+        handled = set()
+        for name in _LIST_IDENTITIES:
+            prefix = f'{name}_'
+
+            def indexed(mapping):
+                keys = [key for key in mapping if key.startswith(prefix) and key[len(prefix):].isdigit()]
+                return sorted(keys, key=lambda key: int(key[len(prefix):]))
+
+            old_keys, new_keys = indexed(previous), indexed(current)
+            if not old_keys and not new_keys:
+                continue
+            handled.update(new_keys)
+            old_rows = [previous[key] for key in old_keys]
+            new_rows = [current[key] for key in new_keys]
+            if old_rows == new_rows:
+                continue
+            count_group, count_field = _INDEXED_LIST_COUNTS[name]
+            previous_count = previous.get(count_group, {}).get(count_field, len(old_rows))
+            disk_count = latest.get(count_group, {}).get(count_field, previous_count)
+            if disk_count != previous_count:
+                raise ConfigConflictError(f'Config list {name} was resized on disk; reload and retry')
+            disk_keys = indexed(latest)
+            disk_rows = [latest[key] for key in disk_keys] if disk_keys else latest.get(name, [])
+            container = {name: disk_rows}
+            ConfigModel._merge_list_field(container, name, old_rows, new_rows)
+            for key in disk_keys:
+                del latest[key]
+            latest.pop(name, None)
+            for index, row in enumerate(container[name], start=1):
+                latest[f'{prefix}{index}'] = row
+        return handled
+
+    @staticmethod
+    def _merge_list_field(latest, key, previous, current):
+        if key not in latest:
+            latest[key] = current
+            return
+        # Compare with the same representation that save() writes to disk.
+        previous = json.loads(json.dumps(previous, default=str))
+        current = json.loads(json.dumps(current, default=str))
+        disk = latest[key]
+        if disk == previous:
+            latest[key] = current
+            return
+        if disk == current:
+            return
+
+        identity_fields = _LIST_IDENTITIES.get(key)
+        if not identity_fields or not all(isinstance(rows, list) for rows in (previous, current, disk)):
+            raise ConfigConflictError(f'Config list {key} changed on disk; reload and retry')
+
+        def identities(rows):
+            if any(not isinstance(row, dict) or any(not isinstance(row.get(field), str)
+                   for field in identity_fields) for row in rows):
+                return None
+            return [tuple(row[field] for field in identity_fields) for row in rows]
+
+        original_order = identities(previous)
+        if (original_order is None or len(set(original_order)) != len(original_order)
+                or identities(current) != original_order or identities(disk) != original_order):
+            raise ConfigConflictError(f'Config list {key} changed on disk; reload and retry')
+
+        for disk_row, old_row, new_row in zip(disk, previous, current):
+            for field, value in new_row.items():
+                if value != old_row.get(field) and disk_row.get(field) not in (old_row.get(field), value):
+                    raise ConfigConflictError(f'Config list {key}.{field} changed on disk; reload and retry')
+            ConfigModel._merge_changed_fields(disk_row, old_row, new_row)
 
     @staticmethod
     def type(key: str) -> str:
@@ -333,6 +460,8 @@ class ConfigModel(ConfigBase):
                 if "description" in value:
                     item["description"] = value["description"]
                 item["default"] = value["default"]
+                if key == 'reset_task_datetime':
+                    item["default"] = beijing_now().strftime('%Y-%m-%d %H:%M:%S')
                 item["value"] = jsons[key] if key in jsons else value["default"]
                 item["type"] = value["type"] if "type" in value else "enum"
                 if '$ref' in value:  # list
@@ -349,7 +478,7 @@ class ConfigModel(ConfigBase):
         groups_value = groups.copy()
 
         result: dict[str, list] = {}
-        for key, value in task.model_dump(context={'hide': True}).items():
+        for key, value in task.model_dump(context={'hide': True, 'display_reset_time': True}).items():
             if key not in groups:
                 for group_name in groups.keys():
                     if group_name in key:
@@ -363,6 +492,9 @@ class ConfigModel(ConfigBase):
         task = convert_to_underscore(task)
         group = convert_to_underscore(group)
         argument = convert_to_underscore(argument)
+        reset_setting = task == 'restart' and group in {'tasks_config_reset', 'task_config'}
+        if reset_setting and argument in {'reset_task_datetime', 'reset_task_datetime_enable'}:
+            group = 'tasks_config_reset'
 
         # pandtic验证
         if isinstance(value, str) and len(value) == 8:
@@ -398,15 +530,19 @@ class ConfigModel(ConfigBase):
                 group_object = v[index] if group_object is None else None
         argument_object = getattr(group_object, argument, None)
 
-        if argument_object is None:
+        if argument_object is None and not (reset_setting and argument == 'reset_task_datetime'):
             logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
             return False
 
-        # XXX temp implementation to enable oasx control the datetime configuration globally rather than a single task
-        if task == "restart" and group == "task_config" and argument == "reset_task_datetime_enable" and value == True:
-            date_time = self.restart.task_config.reset_task_datetime
-            logger.info(f"reset_task_datetime={date_time}")
-            self.reset_datetime_for_all_enabled_tasks(date_time)
+        if reset_setting and argument == 'reset_task_datetime_enable' and value is True:
+            self.reset_task_schedule()
+            return True
+        if reset_setting and argument == 'reset_task_datetime':
+            try:
+                value = TasksReset(reset_task_datetime=value or None).reset_task_datetime
+            except ValidationError as e:
+                logger.warning(str(e))
+                return False
 
         # 桌面客户端「启动实例」按钮：点击置 True → 主进程直接拉起该配置的客户端
         # 实例，完成后改写 False 再走通用保存
@@ -419,9 +555,13 @@ class ConfigModel(ConfigBase):
         # 设置参数
         try:
             setattr(group_object, argument, value)
-            logger.info(f'Set arg {self.config_name}.{task}.{group}.{argument}.{value}')
             self.save()  # 我是没有想到什么方法可以使得属性改变自动保存的
+            logger.info(f'Set arg {self.config_name}.{task}.{group}.{argument}.{value}')
             return True
+        except ConfigConflictError as e:
+            setattr(group_object, argument, argument_object)
+            logger.warning(str(e))
+            return False
         except ValidationError as e:
             logger.error(e)
             return False
@@ -433,7 +573,7 @@ class ConfigModel(ConfigBase):
             self.save()
             logger.info(f'Copy task {model_task_name} success')
             return True
-        except ValidationError as e:
+        except (ValidationError, ConfigConflictError) as e:
             logger.error(e)
             return False
 
@@ -451,38 +591,27 @@ class ConfigModel(ConfigBase):
             self.save()
             logger.info(f'Copy task group {model_task_name}.{model_group_name} success')
             return True
-        except ValidationError as e:
+        except (ValidationError, ConfigConflictError) as e:
             logger.error(e)
             return False
 
-    def replace_next_run(self, d, dt: datetime):
-        for k, v in d.items():
-            if isinstance(v, dict):
-                self.replace_next_run(v, dt=dt)
-            elif k == "next_run":
-                d[k] = dt
-                # convert value to datetime if it's a str
-                if isinstance(v, str):
-                    current_time = datetime.strptime(v, "%Y-%m-%d %H:%M:%S")
-                    if current_time != dt:
-                        d[k] = dt.strftime("%Y-%m-%d %H:%M:%S")
-                # already a datetime value
-                elif isinstance(v, datetime) and v != dt:
-                    d[k] = dt.strftime("%Y-%m-%d %H:%M:%S")
-
-    def reset_datetime_for_all_enabled_tasks(self, task_datetime: datetime):
-        logger.warn(f"trying to reset datetime of all tasks to: {task_datetime}")
-        # logger.info(f"current config: {self.dict()}")
-        data = self.dict()
-        self.replace_next_run(data, task_datetime)
-        # logger.info(f"new config: {data}")
-
-        # write to json config  file
-        self.write_json(self.config_name, data)
-
-        # reload from the newly modified json config file
-        data = self.read_json(self.config_name)
-        super().__init__(**data)
+    def reset_task_schedule(self) -> None:
+        path = Path(filepath_config(self.config_name))
+        task_names = [name for name, task in self.model_dump().items()
+                      if isinstance(task, dict) and 'scheduler' in task]
+        with FileLock(f'{path}.lock'):
+            with path.open(encoding='utf-8') as stream:
+                latest = json.load(stream)
+            restart = latest.setdefault('restart', {})
+            reset = restart.setdefault('tasks_config_reset', {})
+            target = TasksReset.model_validate(reset).reset_task_datetime or beijing_now()
+            next_run = target.strftime('%Y-%m-%d %H:%M:%S')
+            for name in task_names:
+                latest.setdefault(name, {}).setdefault('scheduler', {})['next_run'] = next_run
+            reset['reset_task_datetime_enable'] = False
+            with atomic_write(path, overwrite=True, encoding='utf-8', newline='') as stream:
+                json.dump(latest, stream, indent=2, ensure_ascii=False)
+        logger.info(f'Reset {len(task_names)} task schedules to {next_run} (Beijing time)')
 
 
 if __name__ == "__main__":

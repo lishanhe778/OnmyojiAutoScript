@@ -121,7 +121,7 @@ class Connection(ConnectionAttr):
         # logger.attr('Server', self.config.SERVER)
 
     @Config.when(DEVICE_OVER_HTTP=False)
-    def adb_command(self, cmd, timeout=10):
+    def adb_command(self, cmd, timeout=10, *, serial=None):
         """
         Execute ADB commands in a subprocess,
         usually to be used when pulling or pushing large files.
@@ -134,7 +134,7 @@ class Connection(ConnectionAttr):
             str:
         """
         cmd = list(map(str, cmd))
-        cmd = [self.adb_binary, '-s', self.serial] + cmd
+        cmd = [self.adb_binary, '-s', self.serial if serial is None else serial] + cmd
         logger.info(f'Execute: {cmd}')
 
         # Use shell=True to disable console window when using GUI.
@@ -152,7 +152,7 @@ class Connection(ConnectionAttr):
         return stdout
 
     @Config.when(DEVICE_OVER_HTTP=True)
-    def adb_command(self, cmd, timeout=10):
+    def adb_command(self, cmd, timeout=10, *, serial=None):
         logger.warning(
             f'adb_command() is not available when connecting over http: {self.serial}, '
         )
@@ -422,8 +422,7 @@ class Connection(ConnectionAttr):
         return data
 
     def adb_exec_out(self, cmd, serial=None):
-        cmd.insert(0, 'exec-out')
-        return self.adb_command(cmd, serial)
+        return self.adb_command(['exec-out', *cmd], serial=serial)
 
     def adb_forward(self, remote):
         """
@@ -471,8 +470,8 @@ class Connection(ConnectionAttr):
                     logger.info(f'Reuse reverse: {reverse}')
                     port = int(reverse.local[4:])
                 else:
-                    logger.info(f'Remove redundant forward: {reverse}')
-                    self.adb_forward_remove(reverse.local)
+                    logger.info(f'Remove redundant reverse: {reverse}')
+                    self.adb_reverse_remove(reverse.local)
 
         if port:
             return port

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from cached_property import cached_property
 from pydantic import BaseModel, ValidationError
-from threading import Thread
+from threading import Lock, Thread
 from multiprocessing.queues import Queue
 
 
@@ -60,6 +60,8 @@ class Script:
         self.failure_record = {}
         # 运行loop的线程
         self.loop_thread: Thread = None
+        self._loop_lock = Lock()
+        self._restart_retry_at = None
         # 跨进程排队管理器（仅在 queue_mode=True 时初始化）
         self.instance_guard: InstanceGuard = None
         self.anti_ban_guard: AntiBanGuard = AntiBanGuard()
@@ -181,6 +183,15 @@ class Script:
         task = convert_to_underscore(task)
         group = convert_to_underscore(group)
         argument = convert_to_underscore(argument)
+        if (task == 'restart' and group in {'tasks_config_reset', 'task_config'}
+                and argument in {'reset_task_datetime', 'reset_task_datetime_enable'}):
+            saved = self.config.model.script_set_arg(task, group, argument, value)
+            if saved and argument == 'reset_task_datetime_enable' and value is True:
+                from module.config.config import Config
+                schedule = Config(self.config_name)
+                schedule.update_scheduler()
+                self._gui_update_tasks(schedule)
+            return saved
         # pandtic验证
         if isinstance(value, str):
             if len(value) == 8:
@@ -221,25 +232,28 @@ class Script:
         ret, buffer = cv2.imencode('.jpg', img)
         yield buffer.tobytes()
 
-    def _gui_update_tasks(self) -> None:
+    def _gui_update_tasks(self, config=None) -> None:
         """
         获取更新任务后 pending waiting 的任务 和 当前的任务的数据。打包给gui显示
         :return:
         """
+        config = self.config if config is None else config
         data = {}
         pending = []
         waiting = []
         task = {}
-        if self.config.task is not None and self.config.task.next_run < datetime.now():
-            task["name"] = self.config.task.command
-            task["next_run"] = str(self.config.task.next_run)
+        if config.task is not None and config.task.next_run < datetime.now():
+            task["name"] = config.task.command
+            task["next_run"] = str(config.task.next_run)
         data["task"] = task
 
-        for p in self.config.pending_task[1:]:
+        for p in config.pending_task:
+            if p.command == task.get('name'):
+                continue
             item = {"name": p.command, "next_run": str(p.next_run)}
             pending.append(item)
 
-        for w in self.config.waiting_task:
+        for w in config.waiting_task:
             item = {"name": w.command, "next_run": str(w.next_run)}
             waiting.append(item)
 
@@ -283,18 +297,18 @@ class Script:
 
     def _release_token_before_wait(func):
         @wraps(func)
-        def wrapper(self, future):
+        def wrapper(self, future, **kwargs):
             if self.instance_guard and self.instance_guard.should_release(
                 pending_task=self.config.pending_task,
                 waiting_task=self.config.waiting_task,
                 idle_threshold_minutes=self.config.script.optimization.queue_idle_threshold
             ):
                 self.instance_guard.release()
-            return func(self, future)
+            return func(self, future, **kwargs)
         return wrapper
 
     @_release_token_before_wait
-    def wait_until(self, future):
+    def wait_until(self, future, *, wake_on_pending=True):
         """
         Wait until a specific time.
 
@@ -305,8 +319,9 @@ class Script:
             bool: True if wait finished, False if config changed.
         """
         future = future + timedelta(seconds=1)
-        self.config.start_watching()
         while 1:
+            if self.config.should_reload():
+                return False
             if datetime.now() > future:
                 return True
             # if self.stop_event is not None:
@@ -315,21 +330,16 @@ class Script:
             #         logger.info(f"[{self.config_name}] exited. Reason: Update")
             #         exit(0)
 
-            time.sleep(5)
-
-            # 自身写配置不会改变 mtime，单靠 should_reload() 检测不到 task_call()
-            # 排到当前时刻的任务；主动刷新调度器，发现已到期任务就提前结束等待。
-            try:
+            if wake_on_pending:
                 self.config.update_scheduler()
-                pending = min((t.next_run for t in self.config.pending_task), default=None)
-                if pending is not None and pending <= datetime.now():
-                    logger.info('Task due while waiting: break wait_until')
+                if any(task.next_run < future - timedelta(seconds=1)
+                       for task in self.config.pending_task):
+                    logger.info('Earlier task due while waiting: break wait_until')
                     return False
-            except Exception:
-                pass
 
-            if self.config.should_reload():
-                return False
+            remaining = (future - datetime.now()).total_seconds()
+            # Keep config reload polling within five seconds.
+            time.sleep(max(0.0, min(5, remaining)))
 
     def get_next_task(self) -> str:
         """
@@ -337,6 +347,8 @@ class Script:
         :return:
         """
         while True:
+            if self.config.should_reload():
+                del_cached_property(self, 'config')
             task = self.config.get_next()
             self.config.task = task
             if self.state_queue:
@@ -344,7 +356,11 @@ class Script:
             now = datetime.now()
             antiban_wake = self.anti_ban_guard.wake_time(now, self.config.script.anti_ban)
             if antiban_wake is not None:
-                task.next_run = max(task.next_run, antiban_wake)
+                if self.instance_guard:
+                    self.instance_guard.remove_from_queue()
+                if not self.wait_until(antiban_wake, wake_on_pending=False):
+                    del_cached_property(self, "config")
+                continue
             if not self._try_acquire_queue_token():
                 del_cached_property(self, "config")
                 continue
@@ -397,7 +413,6 @@ class Script:
                 logger.info(f"[Queue] Emulator closed during queue wait")
             except Exception:
                 pass
-        self.config.start_watching()
         while True:
             time.sleep(30)
 
@@ -586,14 +601,26 @@ class Script:
             module_path = str(Path.cwd() / 'tasks' / command / (module_name+'.py'))
             logger.info(f'module_path: {module_path}, module_name: {module_name}')
             task_module = load_module(module_name, module_path)
+            scheduled = self.config.task
+            if scheduled and scheduled.command == command and scheduled.forced_run_id:
+                if not self.config.claim_forced_task(scheduled):
+                    del_cached_property(self, 'config')
+                    return True
             task_module.ScriptTask(config=self.config, device=self.device).run()
         except TaskEnd:
             return True
         except GameNotRunningError as e:
             logger.warning(e)
             self.exception_handler(e=e, command=command)
-            self.config.task_call('Restart')
-            return True
+            if command == 'Restart':
+                self._restart_retry_at = datetime.now() + timedelta(seconds=30)
+                self.config.task_delay(task='Restart', server=False, target=self._restart_retry_at)
+            else:
+                self.config.task_delay(
+                    task=command, server=False, target=datetime.now() + timedelta(minutes=1),
+                )
+                self.config.task_call('Restart')
+            return False
         except (GameStuckError, GameTooManyClickError) as e:
             logger.error(e)
             self.save_error_log()
@@ -693,7 +720,7 @@ class Script:
             # Get task
             task = self.get_next_task()
             # Skip first restart
-            if self.is_first_task and task == 'Restart':
+            if self.is_first_task and task == 'Restart' and not self.config.task.forced_run_id:
                 logger.info('Skip task `Restart` at scheduler start')
                 self.config.task_delay(task='Restart', success=True, server=True)
                 del_cached_property(self, 'config')
@@ -713,6 +740,10 @@ class Script:
             # 所以这里直接把 task 改写成 Restart 并落进下方 Run 分支执行。
             if task != 'Restart' and (getattr(self.device, 'is_desktop', False) or IS_MACINTOSH) \
                     and not self.device.app_is_running():
+                if self._restart_retry_at is not None and datetime.now() < self._restart_retry_at:
+                    if not self.wait_until(self._restart_retry_at, wake_on_pending=False):
+                        del_cached_property(self, 'config')
+                    continue
                 logger.info('Game client not running, run `Restart` to launch and login first')
                 task = 'Restart'
                 self.is_first_task = False
@@ -769,9 +800,25 @@ class Script:
         创建一个线程，运行loop
         :return:
         """
-        if self.loop_thread is None:
-            self.loop_thread = Thread(target=self.loop, name='Script_loop')
+        with self._loop_lock:
+            if self.loop_thread is not None and self.loop_thread.is_alive():
+                return
+            self.loop_thread = Thread(target=self._run_loop_worker, name='Script_loop')
             self.loop_thread.start()
+
+    def _run_loop_worker(self) -> None:
+        try:
+            self.loop()
+        except SystemExit as exc:
+            self._gui_set_status('Error' if exc.code else 'Free')
+        except Exception:
+            logger.exception(f'Scheduler stopped for {self.config_name}')
+            self._gui_set_status('Error')
+        else:
+            self._gui_set_status('Free')
+        finally:
+            with self._loop_lock:
+                self.loop_thread = None
 
 
 if __name__ == "__main__":

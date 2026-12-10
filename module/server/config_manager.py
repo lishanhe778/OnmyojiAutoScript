@@ -4,9 +4,18 @@
 import re
 from pathlib import Path
 
+from module.config.utils import filepath_config
 from module.logger import logger
 
 class ConfigManager:
+
+    @staticmethod
+    def _natural_key(name: str) -> list:
+        """Sort names by embedded numbers: MuMu-2 before MuMu-10."""
+        return [
+            (1, int(part)) if part.isdigit() else (0, part.casefold())
+            for part in re.split(r'(\d+)', name)
+        ]
 
     @staticmethod
     def all_script_files() -> list[str]:
@@ -26,7 +35,7 @@ class ConfigManager:
             # 如果没有脚本文件 则创建一个
             ConfigManager.copy(file='oas1', template='template')
             result.append('oas1')
-        result.sort()
+        result.sort(key=ConfigManager._natural_key)
         return result
 
     @staticmethod
@@ -54,16 +63,15 @@ class ConfigManager:
         :param template:
         :return:
         """
-        config_path = Path.cwd() / 'config'
-        template_path = config_path / f'{template}.json'
-        file_path = config_path / f'{file}.json'
+        template_path = Path(filepath_config(template))
+        file_path = Path(filepath_config(file))
         if file_path.exists():
             logger.error(f'{file_path} is exists')
             return
 
         with open(template_path, 'r', encoding='utf-8') as f:
             template_content = f.read()
-        with open(file_path, 'w', encoding='utf-8') as f:
+        with open(file_path, 'x', encoding='utf-8') as f:
             f.write(template_content)
         logger.info(f'copy {template_path} to {file_path}')
 
@@ -99,9 +107,8 @@ class ConfigManager:
         :param new_name: 新的配置文件名称
         :return: True or False
         """
-        config_path = Path.cwd() / 'config'
-        old_path = config_path / f'{old_name}.json'
-        new_path = config_path / f'{new_name}.json'
+        old_path = Path(filepath_config(old_name))
+        new_path = Path(filepath_config(new_name))
         if not old_path.exists():
             logger.error(f'{old_path} is not exists')
             return False
@@ -123,8 +130,7 @@ class ConfigManager:
         :param file:  不带json后缀
         :return: True or False
         """
-        config_path = Path.cwd() / 'config'
-        file_path = config_path / f'{file}.json'
+        file_path = Path(filepath_config(file))
         if not file_path.exists():
             logger.error(f'{file_path} is not exists')
             return False

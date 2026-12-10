@@ -89,8 +89,8 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
                 logger.warning('failed too many times, exit')
                 break
             if self.current_count >= 30:
-                logger.error(f'current count {self.current_count} >= 20, exit')
-                raise Exception('current count >= 20, exit')
+                logger.warning(f'WantedQuests run reached {self.current_count} battles')
+                break
             cu, re, total, area = self.find_wq(self.device.image)
             logger.info(f"find_wq result: current {cu} remain {re} total {total} area {area}")
             if re == -2:

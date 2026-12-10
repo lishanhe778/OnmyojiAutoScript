@@ -66,7 +66,7 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
             if datetime.now().weekday() >= 4:
                 logger.warning("weekend, exit")
                 self.next_run(True)
-                return
+                raise TaskEnd('Dokan skipped outside configured days')
 
         # # 自动换御魂
         # if cfg.switch_soul_config.enable:

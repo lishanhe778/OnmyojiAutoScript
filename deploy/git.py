@@ -1,9 +1,10 @@
 # This Python file uses the following encoding: utf-8
 # copy from alas https://github.com/LmeSzinc/AzurLaneAutoScript
 import shutil
+import subprocess
 import sys
 
-from deploy.config import DeployConfig
+from deploy.config import DeployConfig, ExecutionError
 from deploy.logger import logger
 from deploy.utils import *
 
@@ -29,11 +30,7 @@ class GitManager(DeployConfig):
             proxy='', ssl_verify=True, keep_changes=False
     ):
         logger.hr('Git Init', 1)
-        if not self.execute(f'"{self.git}" init', allow_failure=True):
-            self.remove('./.git/config')
-            self.remove('./.git/index')
-            self.remove('./.git/HEAD')
-            self.execute(f'"{self.git}" init')
+        self.execute(f'"{self.git}" init')
 
         logger.hr('Set Git Proxy', 1)
         if proxy:
@@ -56,33 +53,38 @@ class GitManager(DeployConfig):
         self.execute(f'"{self.git}" fetch {source} {branch}')
 
         logger.hr('Pull Repository Branch', 1)
-        # Remove git lock
-        for lock_file in [
-            './.git/index.lock',
-            './.git/HEAD.lock',
-            './.git/refs/heads/master.lock',
-        ]:
-            if os.path.exists(lock_file):
-                logger.info(f'Lock file {lock_file} exists, removing')
-                os.remove(lock_file)
         if keep_changes:
-            if self.execute(f'"{self.git}" stash', allow_failure=True):
-                self.execute(f'"{self.git}" pull --ff-only {source} {branch}')
-                if self.execute(f'"{self.git}" stash pop', allow_failure=True):
-                    pass
-                else:
-                    # No local changes to existing files, untracked files not included
-                    logger.info('Stash pop failed, there seems to be no local changes, skip instead')
-            else:
-                logger.info('Stash failed, this may be the first installation, drop changes instead')
-                self.execute(f'"{self.git}" reset --hard {source}/{branch}')
-                self.execute(f'"{self.git}" pull --ff-only {source} {branch}')
+            previous_stash = self._git_ref('refs/stash')
+            stash = None
+            if self._git_ref('HEAD'):
+                self.execute(f'"{self.git}" stash push')
+                new_stash = self._git_ref('refs/stash')
+                if new_stash != previous_stash:
+                    stash = new_stash
+            self.execute(f'"{self.git}" pull --ff-only {source} {branch}')
+            if stash:
+                if not self.execute(f'"{self.git}" stash apply --index {stash}', allow_failure=True):
+                    logger.error(f'Local changes could not be restored. Resolve conflicts before starting OAS. Stash: {stash}')
+                    raise ExecutionError
+                if self._git_ref('refs/stash') == stash:
+                    result = subprocess.run([self.git, 'stash', 'drop', 'stash@{0}'], check=False)
+                    if result.returncode:
+                        logger.warning(f'Could not remove temporary stash {stash}. Local changes were restored.')
         else:
             self.execute(f'"{self.git}" reset --hard {source}/{branch}')
             self.execute(f'"{self.git}" pull --ff-only {source} {branch}')
 
         logger.hr('Show Version', 1)
         self.execute(f'"{self.git}" --no-pager log --no-merges -1')
+
+    def _git_ref(self, ref: str) -> str | None:
+        result = subprocess.run([self.git, 'rev-parse', '--verify', '--quiet', ref],
+                                capture_output=True, text=True, check=False)
+        if result.returncode == 1:
+            return None
+        if result.returncode != 0:
+            raise ExecutionError
+        return result.stdout.strip()
 
     def git_install(self):
         logger.hr('Update Alas', 0)

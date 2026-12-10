@@ -4,6 +4,7 @@
 import os
 import json
 import yaml
+from pathlib import Path, PureWindowsPath
 
 from filelock import FileLock
 from datetime import datetime, timedelta, timezone, time
@@ -13,14 +14,26 @@ from module.logger import logger
 
 DEFAULT_TIME = datetime(2023, 1, 1, 0, 0)
 
+class InvalidConfigName(ValueError):
+    """The caller did not supply a safe configuration name."""
+
+
 def filepath_config(filename, mod_name='script') -> str:
     """
     返回配置文件的路径
     """
-    if mod_name == 'script':
-        return os.path.join('./config', f'{filename}.json')
-    else:
-        return os.path.join('./config', f'{filename}.{mod_name}.json')
+    suffix = '' if mod_name == 'script' else f'.{mod_name}'
+    name = f'{filename}{suffix}.json'
+    if (not isinstance(filename, str) or not filename or filename != filename.strip()
+            or filename in {'.', '..'} or filename.endswith('.')
+            or any(c in name for c in '/\\:<>"|?*') or any(ord(c) < 32 for c in name)
+            or PureWindowsPath(name).is_reserved()):
+        raise InvalidConfigName('Invalid configuration name')
+    root = (Path.cwd() / 'config').resolve()
+    path = root / name
+    if path.resolve().parent != root:
+        raise InvalidConfigName('Configuration path is outside the config directory')
+    return str(path)
 
 def filepath_args(filename='args', mod_name='alas'):
     return f'./module/config/argument/{filename}.json'

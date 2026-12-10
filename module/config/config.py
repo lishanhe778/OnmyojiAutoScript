@@ -10,6 +10,7 @@ import random
 from datetime import datetime, timedelta
 from cached_property import cached_property
 from threading import Lock
+from uuid import uuid4
 
 from module.base.filter import Filter
 from module.config.config_updater import ConfigUpdater
@@ -32,6 +33,7 @@ class Function:
         输入的是每一个ConfigModel的一个字段对象
         :param data:
         """
+        self.forced_run_id = None
         if isinstance(data, dict) is False:
             self.enable = False
             self.command = "Unknown"
@@ -43,7 +45,8 @@ class Function:
             self.next_run = DEFAULT_TIME
             return
 
-        self.enable: bool = data['scheduler']['enable']
+        self.forced_run_id = data['scheduler'].get('forced_run_id')
+        self.enable: bool = data['scheduler']['enable'] or bool(self.forced_run_id)
         self.command: str = ConfigModel.type(key)
         next_run = data['scheduler']['next_run']
         if isinstance(next_run, str):
@@ -102,7 +105,7 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         super(ConfigManual, self).__init__()
         super(ConfigWatcher, self).__init__()
         super(ConfigMenu, self).__init__()
-        self.model = ConfigModel(config_name=config_name)
+        self.reload()
         self.scheduler_update_dt = None  # 调度器更新时间
 
     def __getattr__(self, name):
@@ -165,6 +168,10 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
             logger.exception(f'have no arg {task}.{group}.{argument}')
 
     def reload(self):
+        try:
+            self.start_watching()
+        except FileNotFoundError:
+            self.start_mtime = None
         self.model = ConfigModel(config_name=self.config_name)
 
     def save(self) -> None:
@@ -172,7 +179,7 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         保存配置文件
         :return:
         """
-        self.model.write_json(self.config_name, self.model.dict())
+        self.model.save()
 
     def update_scheduler(self) -> None:
         """
@@ -253,7 +260,9 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
             running = {"name": self.task.command, "next_run": str(self.task.next_run)}
 
         pending = []
-        for p in self.pending_task[1:]:
+        for p in self.pending_task:
+            if p.command == running.get('name'):
+                continue
             item = {"name": p.command, "next_run": str(p.next_run)}
             pending.append(item)
 
@@ -283,11 +292,30 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
                 microsecond=0
             )
             self.model.deep_set(self.model, keys=f'{task}.scheduler.next_run', value=next_run)
+            if not task_enable:
+                self.model.deep_set(self.model, keys=f'{task}.scheduler.forced_run_id', value=uuid4().hex)
             self.save()
             return True
         else:
             logger.info(f"Task call: {task} (skipped because disabled by user)")
             return False
+
+    def claim_forced_task(self, task: Function) -> bool:
+        name = convert_to_underscore(task.command)
+        path = filepath_config(self.config_name)
+        with FileLock(f'{path}.lock'):
+            with open(path, encoding='utf-8') as stream:
+                latest = json.load(stream)
+            scheduler = latest.get(name, {}).get('scheduler', {})
+            if not task.forced_run_id or scheduler.get('forced_run_id') != task.forced_run_id:
+                return False
+            scheduler.pop('forced_run_id')
+            with atomic_write(path, overwrite=True, encoding='utf-8', newline='') as stream:
+                json.dump(latest, stream, indent=2, ensure_ascii=False)
+        running_task = self.model.running_task
+        self.reload()
+        self.model.running_task = running_task
+        return True
 
     def task_delay(self, task: str, start_time: datetime = None,
                    success: bool = None, server: bool = True, target: datetime = None) -> None:

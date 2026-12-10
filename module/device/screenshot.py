@@ -17,7 +17,7 @@ from module.device.method.windows import Window
 from module.device.method.droidcast import DroidCast
 from module.device.method.scrcpy import Scrcpy
 from module.device.method.nemu_ipc import NemuIpc
-from module.exception import RequestHumanTakeover, ScriptError
+from module.exception import GameStuckError, RequestHumanTakeover, ScriptError
 from module.logger import logger
 
 
@@ -57,7 +57,7 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
         self._screenshot_interval.wait()
         self._screenshot_interval.reset()
 
-        for _ in range(2):
+        for attempt in range(2):
             method = self.screenshot_methods.get(
                 self.config.script.device.screenshot_method,
                 self.screenshot_adb  # 第二个参数默认的是screenshot_adb
@@ -74,11 +74,11 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
                 self.screenshot_deque.append({'time': datetime.now(), 'image': self.image})
 
             if self.check_screen_size() and self.check_screen_black():
-                break
-            else:
-                continue
-
-        return self.image
+                return self.image
+            if attempt == 0:
+                self._screenshot_interval.wait()
+                self._screenshot_interval.reset()
+        raise GameStuckError('No valid screenshot after two attempts')
 
     def _handle_orientated_image(self, image):
         """
@@ -162,7 +162,7 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
             # 区间改写用户配置。桌面模式 BitBlt 单帧约 5ms，允许更小间隔
             if getattr(self, 'is_desktop', False):
                 interval = limit_in(origin, 0.05, 0.3)
-            elif self.config.Emulator_ScreenshotMethod == 'nemu_ipc':
+            elif self.config.script.device.screenshot_method == 'nemu_ipc':
                 # nemu_ipc 截图便宜，允许更小默认
                 interval = limit_in(origin, 0.1, 0.2)
             else:

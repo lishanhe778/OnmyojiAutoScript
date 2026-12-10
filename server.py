@@ -72,7 +72,10 @@ def fun(ev: threading.Event):
     )
     args, _ = parser.parse_known_args()
 
-    host = args.host or State.deploy_config.WebuiHost or "0.0.0.0"
+    host = args.host or State.deploy_config.WebuiHost or "127.0.0.1"
+    if not (args.key or State.deploy_config.Password) and host not in {"localhost", "127.0.0.1", "::1"}:
+        logger.warning("No Web password configured. Listening on 127.0.0.1 only.")
+        host = "127.0.0.1"
     port = args.port or int(State.deploy_config.WebuiPort) or 22270
 
     logger.hr("Launcher config")

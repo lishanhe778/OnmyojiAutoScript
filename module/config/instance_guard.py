@@ -120,7 +120,7 @@ class _Heartbeat:
             return
         self._token_lost.clear()
         self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread = threading.Thread(target=self._loop, args=(self._stop_event,), daemon=True)
         self._thread.start()
         logger.info(
             f"[InstanceGuard] Heartbeat started for '{self._config_name}'")
@@ -132,11 +132,13 @@ class _Heartbeat:
         self._thread = None
         self._stop_event = None
 
-    def _loop(self) -> None:
+    def _loop(self, stop_event: threading.Event) -> None:
         """心跳循环。每 INTERVAL 秒刷新 timestamp。"""
-        while not self._stop_event.wait(timeout=self.INTERVAL):
+        while not stop_event.wait(timeout=self.INTERVAL):
             try:
                 with self._state._lock:
+                    if stop_event.is_set():
+                        return
                     state = self._state.read()
                     if state["current"] == self._config_name:
                         state["timestamp"] = datetime.now().isoformat()

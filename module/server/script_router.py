@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi import WebSocket, WebSocketDisconnect
 from datetime import datetime
-from module.config.utils import convert_to_underscore
+from module.config.utils import convert_to_underscore, filepath_config
 
 from module.logger import logger
 from module.server.main_manager import mm
@@ -16,6 +16,15 @@ from tasks.Component.config_base import TimeDelta
 
 
 script_app = APIRouter()
+_config_mutation_lock = asyncio.Lock()
+
+
+async def _retire_config_instance(name: str) -> None:
+    process = mm.script_process.get(name)
+    if process is not None:
+        await process.retire()
+        if mm.script_process.get(name) is process:
+            del mm.script_process[name]
 
 
 @script_app.get('/test')
@@ -32,8 +41,9 @@ async def config_list():
 
 @script_app.post('/config_copy')
 async def config_copy(file: str, template: str = 'template'):
-    mm.copy(file, template)
-    return mm.all_script_files()
+    async with _config_mutation_lock:
+        mm.copy(file, template)
+        return mm.all_script_files()
 
 @script_app.get('/config_new_name')
 async def config_new_name():
@@ -54,12 +64,12 @@ async def config_rename(old_name: str = '', new_name: str = ''):
     """
     if old_name == new_name or new_name == '':
         return False
-    if old_name in mm.script_process:
-        if mm.script_process[old_name].state != ScriptState.INACTIVE:
-            mm.script_process[old_name].stop()
-        del mm.script_process[old_name]
-    if not mm.rename(old_name, new_name):
-        raise HTTPException(status_code=400, detail='Rename failed')
+    filepath_config(old_name)
+    filepath_config(new_name)
+    async with _config_mutation_lock:
+        await _retire_config_instance(old_name)
+        if not mm.rename(old_name, new_name):
+            raise HTTPException(status_code=400, detail='Rename failed')
     return True
 
 
@@ -72,12 +82,11 @@ async def config_delete(name: str = ''):
     """
     if name == '' or name == 'template':
         raise HTTPException(status_code=400, detail='Delete failed')
-    if name in mm.script_process:
-        if mm.script_process[name].state != ScriptState.INACTIVE:
-            mm.script_process[name].stop()
-        del mm.script_process[name]
-    if not mm.delete(name):
-        raise HTTPException(status_code=400, detail='Delete failed')
+    filepath_config(name)
+    async with _config_mutation_lock:
+        await _retire_config_instance(name)
+        if not mm.delete(name):
+            raise HTTPException(status_code=400, detail='Delete failed')
     return True
 
 
@@ -106,7 +115,7 @@ async def task_group_copy(task_name: str, group_name: str, dest_config_name: str
 async def script_start(script_name: str):
     if script_name not in mm.script_process:
         mm.script_process[script_name] = ScriptProcess(script_name)
-    mm.script_process[script_name].start()
+    await mm.script_process[script_name].start()
     return
 
 @script_app.get('/{script_name}/stop')
@@ -114,7 +123,7 @@ async def script_stop(script_name: str):
     if script_name not in mm.script_process:
         logger.warning(f'[{script_name}] script process does not exist')
         return
-    mm.script_process[script_name].stop()
+    await mm.script_process[script_name].stop()
     return
 
 @script_app.get('/{script_name}/{task}/args')
@@ -131,20 +140,21 @@ async def script_task(script_name: str, task: str, group: str, argument: str, ty
                 value = float(value)
             case 'boolean':
                 if isinstance(value, str):
-                    logger.warning(f'[{script_name}] script argument {argument} value is string, try to convert to bool')
-                    if value.lower() in ['true', '1']:
-                        value = True
-                    elif value.lower() in ['false', '0']:
-                        value = False
+                    normalized = value.strip().lower()
+                    if normalized not in {'true', '1', 'false', '0'}:
+                        raise ValueError('Invalid boolean')
+                    value = normalized in {'true', '1'}
                 value = bool(value)
             case 'string':
                 pass
             case 'date_time':
-                value = datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
+                if value or convert_to_underscore(argument) != 'reset_task_datetime':
+                    value = datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
             case 'time_delta':
                 # strptime 是个好东西，但是不能解析00的天数
-                day = int(value[1])
-                date_time = datetime.strptime(value[3:], '%H:%M:%S')
+                days_text, clock_text = value.split()
+                day = int(days_text)
+                date_time = datetime.strptime(clock_text, '%H:%M:%S')
                 value = TimeDelta(days=day, hours=date_time.hour, minutes=date_time.minute, seconds=date_time.second)
             case 'time':
                 value = datetime.strptime(value, '%H:%M:%S').time()
@@ -152,7 +162,17 @@ async def script_task(script_name: str, task: str, group: str, argument: str, ty
     except Exception as e:
         # 类型不正确
         raise HTTPException(status_code=400, detail=f'Argument type error: {e}')
-    return mm.config_cache(script_name).model.script_set_arg(task, group, argument, value)
+    config = mm.config_cache(script_name)
+    saved = config.model.script_set_arg(task, group, argument, value)
+    if (saved and value is True and convert_to_underscore(task) == 'restart'
+            and convert_to_underscore(group) in {'tasks_config_reset', 'task_config'}
+            and convert_to_underscore(argument) == 'reset_task_datetime_enable'):
+        process = mm.script_process.get(script_name)
+        if process is not None:
+            config.reload()
+            config.update_scheduler()
+            await process.broadcast_state({"schedule": config.get_schedule_data()})
+    return saved
 
 
 @script_app.put('/{script_name}/{task}/sync_next_run')
@@ -217,6 +237,9 @@ async def websocket_endpoint(websocket: WebSocket, script_name: str):
         while True:
             # 初次进入，广播state schedule
             data = await websocket.receive_text()
+            if mm.script_process.get(script_name) is not script_process:
+                await script_process.disconnect(websocket)
+                return
             if data == 'get_state':
                 await script_process.broadcast_state({"state": script_process.state})
             elif data == 'get_schedule':

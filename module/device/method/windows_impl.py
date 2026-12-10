@@ -5,11 +5,13 @@ import cv2
 from numpy import frombuffer, uint8, array, random
 import numpy as np
 import time
+from contextlib import ExitStack
 
 from math import dist
 from cached_property import cached_property
 from win32gui import (GetWindowText, EnumWindows, FindWindow, FindWindowEx,
-                      IsWindow, GetWindowRect, GetWindowDC, DeleteObject,
+                      IsWindow, GetWindowRect, GetWindowDC, DeleteObject, ReleaseDC,
+                      BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, SelectObject,
                       SetForegroundWindow, IsWindowVisible, GetDC, GetParent,
                       EnumChildWindows, SetForegroundWindow, GetClientRect)
 from win32con import (SRCCOPY, DESKTOPHORZRES, DESKTOPVERTRES, WM_LBUTTONUP,
@@ -17,7 +19,7 @@ from win32con import (SRCCOPY, DESKTOPHORZRES, DESKTOPVERTRES, WM_LBUTTONUP,
                       WM_NCHITTEST, WM_SETCURSOR, HTCLIENT, WM_MOUSEMOVE,
                       WM_PARENTNOTIFY, WM_MOUSEACTIVATE, WM_MOUSEWHEEL,
                       WM_SETFOCUS, WM_CAPTURECHANGED)
-from win32ui import CreateDCFromHandle, CreateBitmap
+from win32ui import CreateBitmapFromHandle
 from win32api import GetSystemMetrics, SendMessage, MAKELONG, PostMessage
 from win32con import SRCCOPY
 
@@ -51,42 +53,25 @@ class Window(Handle):
         """
         if getattr(self, 'is_desktop_window', False):
             return self.screenshot_desktop_bitblt()
-        widthScreen, heightScreen = self.screenshot_size
-        # 返回句柄窗口的设备环境，覆盖整个窗口，包括非客户区，标题栏，菜单，边框
-        hwndDc = GetWindowDC(self.screenshot_handle_num)
-        # 创建设备描述表
-        mfcDc = CreateDCFromHandle(hwndDc)
-        # 创建内存设备描述表
-        saveDc = mfcDc.CreateCompatibleDC()
-        # 创建位图对象准备保存图片
-        saveBitMap = CreateBitmap()
-        # 为bitmap开辟存储空间
-        saveBitMap.CreateCompatibleBitmap(mfcDc, widthScreen, heightScreen)
-        # 将截图保存到saveBitMap中
-        saveDc.SelectObject(saveBitMap)
-        # 保存bitmap到内存设备描述表
-        saveDc.BitBlt((0, 0), (widthScreen, heightScreen), mfcDc, (0, 0), SRCCOPY)
+        width, height = self.screenshot_size
+        return self._capture_bitblt(self.screenshot_handle_num, width, height, GetWindowDC)
 
-        # 保存图像
-        signedIntsArray = saveBitMap.GetBitmapBits(True)
-        imgSrceen = frombuffer(signedIntsArray, dtype='uint8')
-        imgSrceen.shape = (heightScreen, widthScreen, 4)
-        # 这点很重要 在alas中图片以np.ndarray（RGB）的顺序存储。但是opencv是以BGR
-        imgSrceen = cv2.cvtColor(imgSrceen, cv2.COLOR_BGR2RGB)
-        # imgSrceen = cv2.resize(imgSrceen, (win_size[0], win_size[1]))
-        # 很奇怪的
-
-        # # 测试显示截图图片
-        # cv2.namedWindow('imgSrceen')  # 命名窗口
-        # cv2.imshow("imgSrceen", imgSrceen)  # 显示
-        # cv2.waitKey(0)
-        # cv2.destroyAllWindows()
-
-        # 内存释放
-        DeleteObject(saveBitMap.GetHandle())
-        saveDc.DeleteDC()
-        mfcDc.DeleteDC()
-        return imgSrceen
+    @staticmethod
+    def _capture_bitblt(hwnd, width, height, get_dc):
+        with ExitStack() as cleanup:
+            handle = get_dc(hwnd)
+            if not handle:
+                raise RequestHumanTakeover('Cannot acquire the screenshot window DC')
+            cleanup.callback(ReleaseDC, hwnd, handle)
+            memory_dc = CreateCompatibleDC(handle)
+            cleanup.callback(DeleteDC, memory_dc)
+            bitmap = CreateCompatibleBitmap(handle, width, height)
+            cleanup.callback(DeleteObject, bitmap)
+            previous_bitmap = SelectObject(memory_dc, bitmap)
+            cleanup.callback(SelectObject, memory_dc, previous_bitmap)
+            BitBlt(memory_dc, 0, 0, width, height, handle, 0, 0, SRCCOPY)
+            pixels = frombuffer(CreateBitmapFromHandle(bitmap).GetBitmapBits(True), dtype='uint8')
+            return cv2.cvtColor(pixels.reshape(height, width, 4), cv2.COLOR_BGR2RGB)
 
     def screenshot_desktop_bitblt(self):
         """桌面客户端后台截图：在 DPI 感知上下文内对客户区 DC 做 BitBlt。
@@ -98,7 +83,8 @@ class Window(Handle):
         # 多开摆位重断言：客户端启动后会自行挪回屏幕中央，只在启动时摆一次压不住
         self._desktop_assert_window_pos(self.root_handle_num)
         with dpi_awareness():
-            client_rect = GetClientRect(self.screenshot_handle_num)
+            hwnd = self.screenshot_handle_num
+            client_rect = GetClientRect(hwnd)
             widthScreen = client_rect[2] - client_rect[0]
             heightScreen = client_rect[3] - client_rect[1]
             if widthScreen <= 0 or heightScreen <= 0:
@@ -107,20 +93,7 @@ class Window(Handle):
                     'Desktop client window is minimized, screenshot unavailable. '
                     '请恢复游戏窗口（可被其他窗口遮挡，但不能最小化）'
                 )
-            hwndDc = GetDC(self.screenshot_handle_num)
-            mfcDc = CreateDCFromHandle(hwndDc)
-            saveDc = mfcDc.CreateCompatibleDC()
-            saveBitMap = CreateBitmap()
-            saveBitMap.CreateCompatibleBitmap(mfcDc, widthScreen, heightScreen)
-            saveDc.SelectObject(saveBitMap)
-            saveDc.BitBlt((0, 0), (widthScreen, heightScreen), mfcDc, (0, 0), SRCCOPY)
-            signedIntsArray = saveBitMap.GetBitmapBits(True)
-            imgSrceen = frombuffer(signedIntsArray, dtype='uint8')
-            imgSrceen.shape = (heightScreen, widthScreen, 4)
-            imgSrceen = cv2.cvtColor(imgSrceen, cv2.COLOR_BGR2RGB)
-            DeleteObject(saveBitMap.GetHandle())
-            saveDc.DeleteDC()
-            mfcDc.DeleteDC()
+            imgSrceen = self._capture_bitblt(hwnd, widthScreen, heightScreen, GetDC)
         # 客户端锁定大小导致未校准到目标尺寸时兜底缩放，保证与资产同尺寸
         target_w, target_h = self.screenshot_size
         if (widthScreen, heightScreen) != (target_w, target_h):
